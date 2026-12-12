@@ -1,0 +1,33 @@
+{
+  "name": "tubeline",
+  "productName": "Tubeline",
+  "version": "1.0.0",
+  "description": "A focused desktop app for YouTube with picture-in-picture, watch later, favourites and a dark theme.",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --mac --arm64"
+  },
+  "build": {
+    "appId": "app.tubeline.desktop",
+    "productName": "Tubeline",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.video",
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}
