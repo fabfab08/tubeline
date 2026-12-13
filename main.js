@@ -1,293 +1,233 @@
 'use strict';
-const {
-  app, BrowserWindow, WebContentsView, Menu, ipcMain, shell, session, nativeTheme,
-} = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, shell, session, nativeTheme } = require('electron');
+const http = require('http');
 const path = require('path');
 const fs = require('fs');
+const store = require('./lib/store');
+
+const MOCK = !!process.env.TUBELINE_MOCK;
+const oauth = MOCK ? require('./lib/mock').oauth : require('./lib/oauth');
+const yt = MOCK ? require('./lib/mock').youtube : require('./lib/youtube');
 
 app.setName('Tubeline');
 
-const HOME_URL = 'https://www.youtube.com/';
-const TOOLBAR_H = 48;
-const PANEL_W = 380;
-const PARTITION = 'persist:youtube';
 const isMac = process.platform === 'darwin';
-
-const YT_HOST = /(^|\.)(youtube\.com|youtu\.be)$/;
-// Hosts YouTube may redirect to for the cookie consent page and Google sign-in.
-const AUTH_HOST = /(^|\.)(google\.[a-z]{2,3}(\.[a-z]{2})?|youtube-nocookie\.com)$/;
-const SIGN_IN_URL =
-  'https://accounts.google.com/ServiceLogin?service=youtube&continue=' +
-  encodeURIComponent('https://www.youtube.com/');
-const VIDEO_ID = /^[\w-]{11}$/;
-const LISTS = ['favourites', 'watchLater'];
+const OPEN_HOSTS = new Set(['console.cloud.google.com', 'www.youtube.com', 'accounts.google.com', 'myaccount.google.com']);
+const EMBED = /^https:\/\/www\.youtube(-nocookie)?\.com\/embed\//;
 
 let win = null;
-let toolbar = null;
-let panel = null;
-let yt = null;
-let panelOpen = false;
-let htmlFullscreen = false;
-let windowWasFullscreen = false;
+let server = null;
+let origin = '';
 
-/* ------------------------------------------------------------------ storage */
+/* ------------------------------------------------------- local page server */
+// The interface is served from a private http://127.0.0.1 address (not file://)
+// because YouTube's embedded player needs a real web address as its referrer.
 
-const filePath = (name) => path.join(app.getPath('userData'), name);
-
-function readJson(name, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath(name), 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-function writeJson(name, data) {
-  fs.mkdirSync(app.getPath('userData'), { recursive: true });
-  const tmp = `${filePath(name)}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-  fs.renameSync(tmp, filePath(name));
-}
-
-let settings = { dark: true, zoom: 0, bounds: { width: 1280, height: 800 } };
-let library = { favourites: [], watchLater: [] };
-
-function loadStores() {
-  settings = { ...settings, ...readJson('settings.json', {}) };
-  const raw = readJson('library.json', {});
-  for (const list of LISTS) {
-    library[list] = (Array.isArray(raw[list]) ? raw[list] : [])
-      .filter((x) => x && VIDEO_ID.test(x.id))
-      .map((x) => ({ id: x.id, title: String(x.title || x.id).slice(0, 300), added: Number(x.added) || 0 }));
-  }
-}
-
-const saveSettings = () => writeJson('settings.json', settings);
-const saveLibrary = () => writeJson('library.json', library);
-
-/* ------------------------------------------------------------------ helpers */
-
-function parseUrl(u) {
-  try {
-    const x = new URL(u);
-    return x.protocol === 'https:' || x.protocol === 'http:' ? x : null;
-  } catch {
-    return null;
-  }
-}
-
-function videoId(u) {
-  const x = parseUrl(u);
-  if (!x) return null;
-  const host = x.hostname.replace(/^(www|m)\./, '');
-  let id = null;
-  if (host === 'youtube.com') {
-    if (x.pathname === '/watch') id = x.searchParams.get('v');
-    else {
-      const m = x.pathname.match(/^\/(?:shorts|live|embed)\/([\w-]{11})/);
-      if (m) id = m[1];
+function startServer() {
+  const root = path.join(__dirname, 'renderer');
+  const types = {
+    '.html': 'text/html; charset=utf-8',
+    '.js': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+  };
+  const srv = http.createServer((req, res) => {
+    if (req.method !== 'GET' || !/^127\.0\.0\.1:\d+$/.test(req.headers.host || '')) {
+      res.writeHead(403).end();
+      return;
     }
-  } else if (host === 'youtu.be') {
-    id = x.pathname.slice(1, 12);
-  }
-  return id && VIDEO_ID.test(id) ? id : null;
-}
-
-const cleanTitle = (t) =>
-  String(t || '').replace(/^\(\d+\)\s*/, '').replace(/\s*-\s*YouTube$/, '').trim();
-
-function allowedInView(u) {
-  const x = parseUrl(u);
-  return !!x && x.protocol === 'https:' && (YT_HOST.test(x.hostname) || AUTH_HOST.test(x.hostname));
-}
-
-function openExternal(u) {
-  const x = parseUrl(u);
-  if (x) shell.openExternal(x.toString());
-}
-
-const alive = () => win && !win.isDestroyed() && yt && !yt.webContents.isDestroyed();
-
-/* -------------------------------------------------------------------- theme */
-
-async function applyTheme() {
-  nativeTheme.themeSource = settings.dark ? 'dark' : 'light';
-  // YouTube stores its theme in the PREF cookie (f6=400 is dark).
-  const ses = session.fromPartition(PARTITION);
-  const url = 'https://www.youtube.com';
-  const [existing] = await ses.cookies.get({ url, name: 'PREF' });
-  const params = new URLSearchParams(existing ? existing.value : '');
-  if (settings.dark) params.set('f6', '400');
-  else params.delete('f6');
-  await ses.cookies.set({
-    url,
-    domain: '.youtube.com',
-    path: '/',
-    name: 'PREF',
-    value: params.toString(),
-    secure: true,
-    expirationDate: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 365 * 2,
+    let pathname;
+    try {
+      pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
+    if (pathname === '/') pathname = '/index.html';
+    const full = path.join(root, pathname);
+    if (!full.startsWith(root + path.sep)) {
+      res.writeHead(403).end();
+      return;
+    }
+    fs.readFile(full, (err, buf) => {
+      if (err) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': types[path.extname(full)] || 'application/octet-stream',
+        'Cache-Control': 'no-store',
+      });
+      res.end(buf);
+    });
+  });
+  return new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => resolve(srv));
   });
 }
 
-async function toggleDark() {
-  settings.dark = !settings.dark;
-  saveSettings();
-  await applyTheme();
-  if (alive()) yt.webContents.reload();
-}
+/* ------------------------------------------------------------------ helpers */
 
-/* ------------------------------------------------------------------- layout */
-
-function layout() {
-  if (!alive()) return;
-  const [w, h] = win.getContentSize();
-  if (htmlFullscreen) {
-    toolbar.setVisible(false);
-    panel.setVisible(false);
-    yt.setBounds({ x: 0, y: 0, width: w, height: h });
-    return;
-  }
-  const pw = panelOpen ? PANEL_W : 0;
-  toolbar.setVisible(true);
-  toolbar.setBounds({ x: 0, y: 0, width: w, height: TOOLBAR_H });
-  yt.setBounds({ x: 0, y: TOOLBAR_H, width: Math.max(0, w - pw), height: Math.max(0, h - TOOLBAR_H) });
-  panel.setBounds({ x: w - PANEL_W, y: TOOLBAR_H, width: PANEL_W, height: Math.max(0, h - TOOLBAR_H) });
-  panel.setVisible(panelOpen);
-}
-
-function setPanel(open) {
-  if (!alive()) return;
-  panelOpen = open;
-  layout();
-  if (open) panel.webContents.focus();
-  else yt.webContents.focus();
-  sendState();
-}
-
-/* -------------------------------------------------------------------- state */
-
-function sendState() {
-  if (!alive()) return;
-  const wc = yt.webContents;
-  const id = videoId(wc.getURL());
-  const state = {
-    canBack: wc.navigationHistory.canGoBack(),
-    canForward: wc.navigationHistory.canGoForward(),
-    loading: wc.isLoading(),
-    isVideo: !!id,
-    inFav: !!id && library.favourites.some((x) => x.id === id),
-    inLater: !!id && library.watchLater.some((x) => x.id === id),
-    panelOpen,
-    title: cleanTitle(wc.getTitle()),
-  };
-  if (!toolbar.webContents.isDestroyed()) toolbar.webContents.send('state', state);
-}
-
-function sendLibrary() {
-  for (const v of [toolbar, panel]) {
-    if (v && !v.webContents.isDestroyed()) v.webContents.send('library', library);
-  }
-}
-
-/* ------------------------------------------------------------------ actions */
-
-function toggleItem(list) {
-  if (!alive() || !LISTS.includes(list)) return;
-  const id = videoId(yt.webContents.getURL());
-  if (!id) return;
-  const arr = library[list];
-  const i = arr.findIndex((x) => x.id === id);
-  if (i >= 0) arr.splice(i, 1);
-  else arr.unshift({ id, title: cleanTitle(yt.webContents.getTitle()) || id, added: Date.now() });
-  saveLibrary();
-  sendLibrary();
-  sendState();
-}
-
-function removeItem(list, id) {
-  if (!LISTS.includes(list) || !VIDEO_ID.test(String(id))) return;
-  library[list] = library[list].filter((x) => x.id !== id);
-  saveLibrary();
-  sendLibrary();
-  sendState();
-}
-
-function openVideo(id) {
-  if (!alive() || !VIDEO_ID.test(String(id))) return;
-  yt.webContents.loadURL(`https://www.youtube.com/watch?v=${id}`);
-  setPanel(false);
-}
-
-async function togglePip() {
-  if (!alive()) return;
-  const code = `(async () => {
-    const v = document.querySelector('video.html5-main-video') || document.querySelector('video');
-    if (!v) return 'no-video';
-    if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return 'exited'; }
-    if (v.readyState === 0) return 'not-ready';
-    v.disablePictureInPicture = false;
-    await v.requestPictureInPicture();
-    return 'entered';
-  })()`;
+function openSafe(u) {
+  let x;
   try {
-    await yt.webContents.executeJavaScript(code, true);
-  } catch (err) {
-    console.warn('Picture-in-picture failed:', err.message);
+    x = new URL(u);
+  } catch {
+    return false;
+  }
+  if (x.protocol !== 'https:' || !OPEN_HOSTS.has(x.hostname)) return false;
+  shell.openExternal(x.toString());
+  return true;
+}
+
+const str = (v, n) => String(v ?? '').slice(0, n);
+const tok = (v) => (typeof v === 'string' && /^[\w-]{1,200}$/.test(v) ? v : undefined);
+const send = (name) => {
+  if (win && !win.isDestroyed()) win.webContents.send('command', name);
+};
+
+function friendlyError(err) {
+  if (err.oauth === 'invalid_client') {
+    return 'Google did not accept your Client ID or secret. Check that you copied both exactly, then try again.';
+  }
+  if (err.oauth === 'access_denied') {
+    return 'Sign-in was cancelled, or this Google account is not on your app\'s test-user list (Google Cloud > Google Auth Platform > Audience > Test users).';
+  }
+  if (err.message === 'fetch failed') return "Can't reach Google. Check your internet connection.";
+  return err.message || 'Something went wrong.';
+}
+
+function applyTheme() {
+  nativeTheme.themeSource = store.getSettings().dark ? 'dark' : 'light';
+}
+
+function snapshot() {
+  const s = store.getSecrets();
+  return {
+    mock: MOCK,
+    platform: process.platform,
+    configured: MOCK || !!(s.clientId && s.clientSecret),
+    signedIn: MOCK || oauth.isSignedIn(),
+    library: store.getLibrary(),
+  };
+}
+
+const PIP_CODE = `(async () => {
+  const v = document.querySelector('video.html5-main-video') || document.querySelector('video');
+  if (!v) return 'no-video';
+  if (document.pictureInPictureElement) { await document.exitPictureInPicture(); return 'exited'; }
+  if (v.readyState === 0) return 'not-ready';
+  v.disablePictureInPicture = false;
+  await v.requestPictureInPicture();
+  return 'entered';
+})()`;
+
+/* --------------------------------------------------------------------- IPC */
+
+function guard(e) {
+  const f = e.senderFrame;
+  if (!win || e.sender !== win.webContents || !f || f.parent || !f.url.startsWith(origin)) {
+    throw new Error('Not allowed');
   }
 }
 
-function focusSearch() {
-  if (!alive()) return;
-  yt.webContents.focus();
-  yt.webContents
-    .executeJavaScript(
-      `(() => { const i = document.querySelector('input[name="search_query"]') || document.querySelector('input#search'); if (i) { i.focus(); i.select(); } })()`,
-      true,
-    )
-    .catch(() => {});
+function handle(channel, fn) {
+  ipcMain.handle(channel, async (e, ...args) => {
+    guard(e);
+    return fn(...args);
+  });
 }
 
-function setZoom(level) {
-  settings.zoom = Math.max(-3, Math.min(5, level));
-  if (alive()) yt.webContents.setZoomLevel(settings.zoom);
-  saveSettings();
+function registerIpc() {
+  handle('init', () => snapshot());
+
+  handle('creds:save', (c) => {
+    const id = str(c?.clientId, 200).trim();
+    const secret = str(c?.clientSecret, 200).trim();
+    if (!/^[\w.-]+\.apps\.googleusercontent\.com$/.test(id)) {
+      return { ok: false, error: 'That does not look like a Client ID. It should end in .apps.googleusercontent.com.' };
+    }
+    if (secret.length < 10 || /\s/.test(secret)) {
+      return { ok: false, error: 'That does not look like a Client secret. Copy it again from the Google Cloud page.' };
+    }
+    const same = store.getSecrets().clientId === id;
+    store.setSecrets(same ? { clientId: id, clientSecret: secret } : { clientId: id, clientSecret: secret, tokens: null });
+    yt.clearCache();
+    return { ok: true, snapshot: snapshot() };
+  });
+
+  handle('creds:clear', async () => {
+    await oauth.signOut();
+    store.clearSecrets();
+    yt.clearCache();
+    return snapshot();
+  });
+
+  handle('auth:signin', async () => {
+    try {
+      await oauth.signIn();
+      yt.clearCache();
+      if (win && !win.isDestroyed()) {
+        win.show();
+        win.focus();
+      }
+      return { ok: true, snapshot: snapshot() };
+    } catch (err) {
+      return { ok: false, error: friendlyError(err) };
+    }
+  });
+
+  handle('auth:cancel', () => oauth.cancelSignIn());
+
+  handle('auth:signout', async () => {
+    await oauth.signOut();
+    yt.clearCache();
+    return snapshot();
+  });
+
+  handle('api', async (name, args = {}) => {
+    const calls = {
+      feed: () => yt.feed(!!args.refresh),
+      search: () => yt.search(str(args.q, 200), tok(args.page)),
+      liked: () => yt.liked(tok(args.page)),
+      playlists: async () => ({ playlists: await yt.playlists() }),
+      playlistItems: () => yt.playlistItems(str(args.id, 64), tok(args.page)),
+      me: () => yt.me(),
+    };
+    if (!Object.hasOwn(calls, name)) return { ok: false, error: 'Unknown request.' };
+    try {
+      return { ok: true, data: await calls[name]() };
+    } catch (err) {
+      return { ok: false, error: friendlyError(err), code: err.code };
+    }
+  });
+
+  handle('lib:toggle', (list, video) => store.toggle(list, video));
+  handle('lib:remove', (list, id) => store.remove(list, str(id, 20)));
+
+  handle('theme:toggle', () => {
+    const s = store.getSettings();
+    s.dark = !s.dark;
+    store.saveSettings();
+    applyTheme();
+    buildMenu();
+    return s.dark;
+  });
+
+  handle('external', (url) => openSafe(String(url)));
+
+  handle('pip', async () => {
+    if (!win || win.isDestroyed()) return 'none';
+    const frame = win.webContents.mainFrame.framesInSubtree.find((f) => EMBED.test(f.url));
+    if (!frame) return 'no-video';
+    try {
+      return await frame.executeJavaScript(PIP_CODE, true);
+    } catch (err) {
+      console.warn('Picture-in-picture failed:', err.message);
+      return 'failed';
+    }
+  });
 }
-
-function run(name, arg) {
-  if (!alive()) return;
-  const wc = yt.webContents;
-  switch (name) {
-    case 'back': if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack(); break;
-    case 'forward': if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward(); break;
-    case 'reload': wc.reload(); break;
-    case 'home': wc.loadURL(HOME_URL); break;
-    case 'signin': wc.loadURL(SIGN_IN_URL); break;
-    case 'pip': togglePip(); break;
-    case 'fav': toggleItem('favourites'); break;
-    case 'later': toggleItem('watchLater'); break;
-    case 'library': setPanel(!panelOpen); break;
-    case 'close-panel': setPanel(false); break;
-    case 'search': focusSearch(); break;
-    case 'open': openVideo(arg); break;
-    case 'remove': if (arg) removeItem(arg.list, arg.id); break;
-    default: break;
-  }
-}
-
-ipcMain.on('action', (e, name, arg) => {
-  if (!alive()) return;
-  if (e.sender !== toolbar.webContents && e.sender !== panel.webContents) return;
-  run(String(name), arg);
-});
-
-ipcMain.on('ready', (e) => {
-  if (!alive()) return;
-  if (e.sender !== toolbar.webContents && e.sender !== panel.webContents) return;
-  e.sender.send('library', library);
-  e.sender.send('fullscreen', win.isFullScreen());
-  sendState();
-});
 
 /* --------------------------------------------------------------------- menu */
 
@@ -300,37 +240,44 @@ function buildMenu() {
     {
       label: 'Navigate',
       submenu: [
-        item('Home', 'CmdOrCtrl+Shift+H', () => run('home')),
-        item('Back', 'CmdOrCtrl+[', () => run('back')),
-        item('Forward', 'CmdOrCtrl+]', () => run('forward')),
-        item('Reload', 'CmdOrCtrl+R', () => run('reload')),
+        item('Subscriptions', 'CmdOrCtrl+Shift+H', () => send('home')),
+        item('Watch Later and Favourites', 'CmdOrCtrl+Shift+B', () => send('library')),
+        item('Back', 'CmdOrCtrl+[', () => send('back')),
         { type: 'separator' },
-        item('Sign in with Google', undefined,() => run('signin')),
-        item('Search YouTube', 'CmdOrCtrl+K', () => run('search')),
+        item('Search YouTube', 'CmdOrCtrl+K', () => send('search')),
       ],
     },
     {
       label: 'Video',
       submenu: [
-        item('Picture in Picture', 'CmdOrCtrl+Shift+P', () => run('pip')),
-        item('Add to / Remove from Favourites', 'CmdOrCtrl+D', () => run('fav')),
-        item('Add to / Remove from Watch Later', 'CmdOrCtrl+Shift+L', () => run('later')),
-        { type: 'separator' },
-        item('Show Library', 'CmdOrCtrl+Shift+B', () => run('library')),
+        item('Picture in Picture', 'CmdOrCtrl+Shift+P', () => send('pip')),
+        item('Add to / Remove from Favourites', 'CmdOrCtrl+D', () => send('fav')),
+        item('Add to / Remove from Watch Later', 'CmdOrCtrl+Shift+L', () => send('later')),
       ],
     },
     { role: 'editMenu' },
     {
       label: 'View',
       submenu: [
-        item('Dark Theme', 'CmdOrCtrl+Shift+D', () => toggleDark(), { type: 'checkbox', checked: settings.dark }),
+        item(
+          'Dark Theme',
+          'CmdOrCtrl+Shift+D',
+          () => {
+            const s = store.getSettings();
+            s.dark = !s.dark;
+            store.saveSettings();
+            applyTheme();
+            buildMenu();
+          },
+          { type: 'checkbox', checked: store.getSettings().dark },
+        ),
         { type: 'separator' },
-        item('Zoom In', 'CmdOrCtrl+Plus', () => setZoom(settings.zoom + 0.5)),
-        item('Zoom In', 'CmdOrCtrl+=', () => setZoom(settings.zoom + 0.5), { visible: false }),
-        item('Zoom Out', 'CmdOrCtrl+-', () => setZoom(settings.zoom - 0.5)),
-        item('Actual Size', 'CmdOrCtrl+0', () => setZoom(0)),
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { role: 'resetZoom' },
         { type: 'separator' },
         { role: 'togglefullscreen' },
+        ...(app.isPackaged ? [] : [{ type: 'separator' }, { role: 'toggleDevTools' }]),
       ],
     },
     { role: 'windowMenu' },
@@ -340,115 +287,50 @@ function buildMenu() {
 
 /* ------------------------------------------------------------------- window */
 
-function userAgent() {
-  const name = app.getName().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return app.userAgentFallback
-    .replace(/\sElectron\/\S+/, '')
-    .replace(new RegExp(`\\s${name}\\/\\S+`, 'i'), '');
-}
-
-function uiView() {
-  const v = new WebContentsView({
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  });
-  v.setBackgroundColor('#0f0f0f');
-  // UI views only ever show local files.
-  v.webContents.on('will-navigate', (e) => e.preventDefault());
-  v.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  return v;
-}
-
-async function createWindow() {
-  const b = settings.bounds || {};
+function createWindow() {
+  const b = store.getSettings().bounds || {};
   win = new BrowserWindow({
     width: b.width || 1280,
     height: b.height || 800,
     x: b.x,
     y: b.y,
-    minWidth: 720,
-    minHeight: 480,
-    backgroundColor: '#0f0f0f',
+    minWidth: 760,
+    minHeight: 520,
+    backgroundColor: store.getSettings().dark ? '#0f0f0f' : '#ffffff',
     title: 'Tubeline',
     titleBarStyle: isMac ? 'hiddenInset' : 'default',
-    trafficLightPosition: { x: 16, y: 16 },
+    trafficLightPosition: { x: 16, y: 18 },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      autoplayPolicy: 'no-user-gesture-required',
+    },
   });
 
-  const ses = session.fromPartition(PARTITION);
-  ses.setUserAgent(userAgent());
-  const permitted = ['fullscreen', 'clipboard-sanitized-write'];
-  ses.setPermissionRequestHandler((_wc, permission, cb) => cb(permitted.includes(permission)));
-  ses.setPermissionCheckHandler((_wc, permission) => permitted.includes(permission));
-
-  yt = new WebContentsView({
-    webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false },
-  });
-  yt.setBackgroundColor('#0f0f0f');
-  toolbar = uiView();
-  panel = uiView();
-  panel.setVisible(false);
-
-  win.contentView.addChildView(yt);
-  win.contentView.addChildView(toolbar);
-  win.contentView.addChildView(panel);
-
-  const wc = yt.webContents;
+  const wc = win.webContents;
   wc.on('will-navigate', (e, url) => {
-    if (!allowedInView(url)) {
+    if (!url.startsWith(origin)) {
       e.preventDefault();
-      openExternal(url);
+      openSafe(url);
     }
   });
   wc.setWindowOpenHandler(({ url }) => {
-    if (allowedInView(url)) wc.loadURL(url);
-    else openExternal(url);
+    openSafe(url);
     return { action: 'deny' };
   });
-  for (const ev of ['did-start-loading', 'did-stop-loading', 'did-navigate', 'did-navigate-in-page', 'page-title-updated']) {
-    wc.on(ev, sendState);
-  }
-  wc.on('dom-ready', () => wc.setZoomLevel(settings.zoom));
-
-  wc.on('enter-html-full-screen', () => {
-    htmlFullscreen = true;
-    windowWasFullscreen = win.isFullScreen();
-    if (!windowWasFullscreen) win.setFullScreen(true);
-    layout();
-  });
-  wc.on('leave-html-full-screen', () => {
-    htmlFullscreen = false;
-    if (!windowWasFullscreen && win.isFullScreen()) win.setFullScreen(false);
-    layout();
-  });
-
-  win.on('resize', layout);
-  win.on('enter-full-screen', () => {
-    toolbar.webContents.send('fullscreen', true);
-    layout();
-  });
-  win.on('leave-full-screen', () => {
-    toolbar.webContents.send('fullscreen', false);
-    layout();
-  });
   win.on('close', () => {
-    if (!win.isFullScreen() && !win.isMaximized()) settings.bounds = win.getBounds();
-    saveSettings();
+    if (!win.isFullScreen() && !win.isMaximized()) {
+      store.getSettings().bounds = win.getBounds();
+      store.saveSettings();
+    }
   });
   win.on('closed', () => {
-    win = toolbar = panel = yt = null;
-    panelOpen = false;
-    htmlFullscreen = false;
+    win = null;
   });
 
-  layout();
-  toolbar.webContents.loadFile(path.join(__dirname, 'renderer', 'toolbar.html'));
-  panel.webContents.loadFile(path.join(__dirname, 'renderer', 'panel.html'));
-  await applyTheme();
-  wc.loadURL(HOME_URL);
+  return win.loadURL(`${origin}/index.html`);
 }
 
 /* ---------------------------------------------------------------- lifecycle */
@@ -462,17 +344,34 @@ if (!app.requestSingleInstanceLock()) {
     win.focus();
   });
 
-  app.whenReady().then(() => {
-    loadStores();
+  app.on('web-contents-created', (_e, contents) => {
+    contents.on('will-attach-webview', (e) => e.preventDefault());
+  });
+
+  app.whenReady().then(async () => {
+    store.load();
+    applyTheme();
+    server = await startServer();
+    origin = `http://127.0.0.1:${server.address().port}`;
+
+    const allowed = ['fullscreen'];
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, cb) => cb(allowed.includes(permission)));
+    session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowed.includes(permission));
+
+    registerIpc();
     buildMenu();
-    return createWindow();
+    await createWindow();
   });
 
   app.on('window-all-closed', () => {
     if (!isMac) app.quit();
   });
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  app.on('activate', async () => {
+    if (BrowserWindow.getAllWindows().length === 0 && origin) await createWindow();
+  });
+
+  app.on('before-quit', () => {
+    if (server) server.close();
   });
 }
