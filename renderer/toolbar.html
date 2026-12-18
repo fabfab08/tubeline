@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>Toolbar</title>
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    .bar {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      height: 48px;
+      padding: 0 10px;
+      border-bottom: 1px solid var(--line);
+      -webkit-app-region: drag;
+    }
+    body.darwin:not(.fs) .bar { padding-left: 86px; }
+
+    .btn {
+      display: grid;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      color: var(--text);
+      -webkit-app-region: no-drag;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-hover); }
+    .btn:active:not(:disabled) { background: var(--bg-active); }
+    .btn:disabled { opacity: .35; cursor: default; }
+
+    .gap { width: 8px; }
+
+    .title {
+      flex: 1;
+      min-width: 0;
+      padding: 0 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: center;
+      color: var(--muted);
+    }
+
+    .profile {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 150px;
+      height: 30px;
+      margin-right: 6px;
+      padding: 0 10px 0 8px;
+      border-radius: 15px;
+      background: var(--bg-hover);
+      -webkit-app-region: no-drag;
+    }
+    .profile:hover { background: var(--bg-active); }
+    .profile span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    #fav.on { color: var(--fav); }
+    #fav.on svg { fill: currentColor; }
+    #later.on { color: var(--later); }
+    #later.on svg circle { fill: currentColor; fill-opacity: .25; }
+    #library.on { background: var(--bg-hover); }
+
+    #reload.loading svg { animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { #reload.loading svg { animation: none; } }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <button class="btn" id="back" data-action="back" title="Back" aria-label="Back" disabled>
+      <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+    </button>
+    <button class="btn" id="forward" data-action="forward" title="Forward" aria-label="Forward" disabled>
+      <svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+    </button>
+    <button class="btn" id="reload" data-action="reload" title="Reload" aria-label="Reload">
+      <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>
+    </button>
+    <button class="btn" id="home" data-action="home" title="Home" aria-label="Home">
+      <svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h5v-6h4v6h5V10"/></svg>
+    </button>
+
+    <div class="title" id="title">YouTube</div>
+
+    <button class="profile" id="profile" data-action="profiles" title="Switch or manage profiles" aria-label="Profiles">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+      <span id="profileName">Default</span>
+    </button>
+    <button class="btn" id="pip" data-action="pip" title="Picture in picture" aria-label="Picture in picture">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor"/></svg>
+    </button>
+    <button class="btn" id="fav" data-action="fav" title="Favourite this video" aria-label="Favourite this video" disabled>
+      <svg viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/></svg>
+    </button>
+    <button class="btn" id="later" data-action="later" title="Watch later" aria-label="Watch later" disabled>
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+    </button>
+    <span class="gap"></span>
+    <button class="btn" id="library" data-action="library" title="Library" aria-label="Library">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    </button>
+  </div>
+  <script src="toolbar.js"></script>
+</body>
+</html>
